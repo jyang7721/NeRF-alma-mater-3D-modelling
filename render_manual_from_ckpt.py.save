@@ -1,0 +1,179 @@
+ torch
+from pathlib import Path
+import imageio.v2 as imageio
+import torch.serialization
+
+# 防止 OpenMP 崩
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+
+# 允许 torch.load 完整反序列化（不只是 weights_only）
+_orig_load = torch.load
+def trusted_load(f, map_location=None):
+    return _orig_load(f, map_location=map_location, weights_only=False)
+torch.load = trusted_load
+
+########################################
+# 路径配置：根据你的工程情况
+########################################
+
+DATA_DIR = Path("my_scene/processed")  # 训练用的数据（ns-process-data 的输出）
+RUN_DIR = Path("outputs/processed/nerfacto/2025-10-29_154943")
+CKPT_DIR = RUN_DIR / "nerfstudio_models"
+CKPT_PATH = CKPT_DIR / "step-000002999.ckpt"  # 确保和你实际 ckpt 文件名一致
+
+OUTPUT_DIR = Path("renders/stills_manual")
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+print(">>> 使用数据目录:", DATA_DIR)
+print(">>> 使用 checkpoint:", CKPT_PATH)
+
+########################################
+# 第0步：加载 checkpoint state_dict
+########################################
+
+ckpt = torch.load(CKPT_PATH, map_location="cpu")
+print(">>> ckpt keys:", ckpt.keys())
+
+pipeline_state = ckpt["pipeline"]  # OrderedDict
+print(">>> pipeline_state 子keys示例:", list(pipeline_state.keys())[:10])
+
+# pipeline_state 里面一般会有类似：
+# 'datamanager.train_dataset', 'datamanager.eval_dataset', 'model.field.mlp_base.layers.0.weight', ...
+# 我们真正想恢复的是 model.* 这部分
+
+########################################
+# 第1步：重建 datamanager & model (推理模式)
+########################################
+
+# nerfstudio 提供了现成的 config 类，我们可以组装一个最小 pipeline
+from nerfstudio.data.datamanagers.parallel_datamanager import ParallelDataManagerConfig
+from nerfstudio.data.dataparsers.nerfstudio_dataparser import NerfstudioDataParserConfig
+from nerfstudio.models.nerfacto import NerfactoModelConfig
+from nerfstudio.pipelines.base_pipeline import VanillaPipelineConfig
+from nerfstudio.configs.base_config import MachineConfig
+from nerfstudio.data.pixel_samplers import PixelSamplerConfig
+
+print(">>> 搭建推理配置...")
+
+machine_cfg = MachineConfig(
+    seed=42,
+    num_devices=1,
+    num_machines=1,
+    machine_rank=0,
+    dist_url="auto",
+    device_type="cpu",  # 用CPU
+)
+
+datamanager_cfg = ParallelDataManagerConfig(
+    _target=None,
+    data=DATA_DIR,
+    dataparser=NerfstudioDataParserConfig(
+        _target=None,
+        data=Path("."),           # 相对 my_scene/processed 里的 transforms.json
+        scale_factor=1.0,
+        scene_scale=1.0,
+        orientation_method="up",
+        center_method="poses",
+        auto_scale_poses=True,
+        eval_mode="fraction",
+        train_split_fraction=0.9,
+        eval_interval=8,
+    ),
+    train_num_rays_per_batch=1024,
+    eval_num_rays_per_batch=1024,
+    pixel_sampler=PixelSamplerConfig(
+        _target=None,
+        num_rays_per_batch=1024,
+        keep_full_image=False,
+        is_equirectangular=False,
+        rejection_sample_mask=True,
+    ),
+    num_processes=1,
+    queue_size=2,
+)
+
+model_cfg = NerfactoModelConfig(
+    _target=None,
+    # 保持和CPU兼容
+    implementation="torch",
+    eval_num_rays_per_chunk=8192,
+    hidden_dim=64,
+    hidden_dim_color=64,
+    near_plane=0.05,
+    far_plane=1000.0,
+    background_color="last_sample",
+)
+
+pipeline_cfg = VanillaPipelineConfig(
+    _target=None,
+    datamanager=datamanager_cfg,
+    model=model_cfg,
+)
+
+print(">>> 根据 config 实例化 pipeline...")
+pipeline = pipeline_cfg.setup(device=torch.device("cpu"))
+model = pipeline.model
+datamanager = pipeline.datamanager
+
+model.eval()
+
+########################################
+# 第2步：把checkpoint里的模型权重 load 进来
+########################################
+
+# checkpoint 的 keys 可能长这样：
+#   'model.field.mlp_base.layers.0.weight'
+# 我们只挑出以 "model." 开头的部分组装成一个新的 state_dict
+model_state = {}
+for k, v in pipeline_state.items():
+    if k.startswith("model."):
+        new_k = k[len("model."):]  # 去掉"model."前缀，对应到 model.state_dict() 的key
+        model_state[new_k] = v
+
+print(">>> 从checkpoint中提取到的模型参数数量:", len(model_state))
+
+# 把这些参数喂进当前model
+missing, unexpected = model.load_state_dict(model_state, strict=False)
+print(">>> 加载权重: missing keys =", missing)
+print(">>> 加载权重: unexpected keys =", unexpected)
+
+########################################
+# 第3步：拿 eval / train 的相机视角并渲染成PNG
+########################################
+
+# datamanager 在 nerfstudio 里通常包含：
+#   datamanager.train_dataset / datamanager.eval_dataset
+eval_dataset = getattr(datamanager, "eval_dataset", None)
+if eval_dataset is None and hasattr(datamanager, "get_eval_dataset"):
+    eval_dataset = datamanager.get_eval_dataset()
+
+if eval_dataset is None:
+    print(">>> 没有 eval_dataset，使用 train_dataset")
+    eval_dataset = getattr(datamanager, "train_dataset", None)
+
+if eval_dataset is None:
+    raise RuntimeError("无法获取可渲染的数据集")
+
+from nerfstudio.utils.eval_utils import render_image
+
+print(">>> 开始渲染前5个视角到 PNG ...")
+num_views = min(5, len(eval_dataset))
+for i in range(num_views):
+    sample = eval_dataset[i]
+
+    # 做成 batch
+    if hasattr(datamanager, "collate"):
+        batch = datamanager.collate([sample])
+    else:
+        batch = sample
+
+    with torch.no_grad():
+        out = render_image(model, batch)
+        rgb = out["rgb"].clamp(0.0, 1.0).cpu().numpy()
+
+    out_path = OUTPUT_DIR / f"manual_frame_{i:03d}.png"
+    imageio.imwrite(out_path, (rgb * 255).astype("uint8"))
+    print(f"✅ 已保存 {out_path}")
+
+print(">>> 全部完成！请查看:", OUTPUT_DIR)
+
